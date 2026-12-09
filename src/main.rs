@@ -1,0 +1,157 @@
+mod capture;
+mod options;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use serde_json::{Map, Value, json};
+use tokio::sync::Semaphore;
+
+use capture::BrowserPool;
+
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+
+struct AppState {
+    pool: BrowserPool,
+    /// Big full page captures are memory hungry, so limit parallel work.
+    slots: Semaphore,
+}
+
+type Shared = Arc<AppState>;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(4417);
+    let state: Shared = Arc::new(AppState { pool: BrowserPool::default(), slots: Semaphore::new(3) });
+
+    // Warm up the browser so the first capture is fast.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            if let Err(e) = state.pool.get().await {
+                eprintln!("[screenshot] browser launch failed: {e:#}");
+            }
+        });
+    }
+
+    let app = Router::new()
+        .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route("/api/devices", get(devices))
+        .route("/api/screenshot", get(screenshot_get).post(screenshot_post))
+        .with_state(state);
+
+    // Only reachable from this machine.
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let url = format!("http://{addr}");
+    println!("website-screenshot running at {url}");
+    if std::env::var_os("NO_OPEN").is_none() {
+        open_in_browser(&url);
+    }
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+fn open_in_browser(url: &str) {
+    #[cfg(windows)]
+    let cmd = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
+    #[cfg(target_os = "macos")]
+    let cmd = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let cmd = std::process::Command::new("xdg-open").arg(url).spawn();
+    let _ = cmd;
+}
+
+async fn devices() -> Json<Value> {
+    let list: Vec<Value> = options::DEVICE_PRESETS
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id, "label": p.label, "width": p.width, "height": p.height,
+                "scale": p.scale, "mobile": p.is_mobile, "touch": p.has_touch,
+            })
+        })
+        .collect();
+    Json(json!(list))
+}
+
+async fn screenshot_get(State(state): State<Shared>, Query(params): Query<HashMap<String, String>>) -> Response {
+    let input: Map<String, Value> = params.into_iter().map(|(k, v)| (k, Value::String(v))).collect();
+    handle(state, input).await
+}
+
+async fn screenshot_post(State(state): State<Shared>, body: Result<Json<Value>, axum::extract::rejection::JsonRejection>) -> Response {
+    match body {
+        Ok(Json(Value::Object(map))) => handle(state, map).await,
+        Ok(_) => error(StatusCode::BAD_REQUEST, "Request body must be a JSON object"),
+        Err(_) => error(StatusCode::BAD_REQUEST, "Request body must be valid JSON"),
+    }
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({ "error": message }))).into_response()
+}
+
+fn file_name(url: &str, device: &str, ext: &str) -> String {
+    let host = url.split("://").nth(1).unwrap_or(url).split(['/', '?', '#']).next().unwrap_or("page");
+    let host: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' { c } else { '_' }).collect();
+    format!("{host}-{device}.{ext}")
+}
+
+async fn handle(state: Shared, input: Map<String, Value>) -> Response {
+    let opts = match options::parse(&input) {
+        Ok(o) => o,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.0),
+    };
+    let download = matches!(input.get("download"), Some(Value::Bool(true)))
+        || matches!(input.get("download"), Some(Value::String(s)) if s == "1" || s == "true");
+
+    let _slot = state.slots.acquire().await.expect("semaphore closed");
+    let started = Instant::now();
+    println!("[screenshot] {} ({}, {}x{} @{}x{})", opts.url, opts.device, opts.width, opts.height, opts.scale, if opts.full_page { ", full page" } else { "" });
+
+    match capture::capture(&state.pool, &opts).await {
+        Ok(res) => {
+            let ms = started.elapsed().as_millis();
+            println!("[screenshot]   done in {ms} ms: {}x{} px, {} tile(s), {} KB", res.width, res.height, res.tiles, res.image.len() / 1024);
+            let name = file_name(&opts.url, &opts.device, opts.format.ext());
+            let mut headers = HeaderMap::new();
+            let mut set = |k: &'static str, v: String| {
+                if let Ok(v) = HeaderValue::from_str(&v) {
+                    headers.insert(k, v);
+                }
+            };
+            set(header::CONTENT_TYPE.as_str(), opts.format.mime().to_string());
+            set(header::CONTENT_DISPOSITION.as_str(), format!("{}; filename=\"{name}\"", if download { "attachment" } else { "inline" }));
+            set(header::CACHE_CONTROL.as_str(), "no-store".into());
+            set("x-image-width", res.width.to_string());
+            set("x-image-height", res.height.to_string());
+            set("x-capture-ms", ms.to_string());
+            set("x-file-name", name);
+            let mut warnings = Vec::new();
+            if res.load_timed_out {
+                warnings.push("The page did not finish loading before the timeout; captured what had rendered.".to_string());
+            }
+            if res.truncated {
+                warnings.push(format!("Page is taller than {} px allows for {}; the capture was cut off.", opts.format.max_height(), opts.format.ext().to_uppercase()));
+            }
+            if !warnings.is_empty() {
+                set("x-warning", warnings.join(" "));
+            }
+            (StatusCode::OK, headers, res.image).into_response()
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            eprintln!("[screenshot]   failed: {msg}");
+            let status = if msg.contains("net::ERR_") || msg.starts_with("Could not load") { StatusCode::BAD_GATEWAY } else { StatusCode::INTERNAL_SERVER_ERROR };
+            error(status, &msg)
+        }
+    }
+}
