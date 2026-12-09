@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Website Screenshot (local)</title>
+<title>Web Screenshot</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -29,6 +29,12 @@
   header {
     display: flex; align-items: baseline; gap: 12px;
     padding: 16px 24px; border-bottom: 1px solid var(--border);
+  }
+  .app header { display: none; }
+  .app .preview { max-height: calc(100vh - 130px); }
+  .status button.link {
+    border: 0; background: none; padding: 0; margin-left: 6px; color: var(--text);
+    font: inherit; text-decoration: underline; cursor: pointer;
   }
   header h1 { margin: 0; font-size: 16px; font-weight: 600; }
   header span { color: var(--muted); font-size: 13px; }
@@ -110,8 +116,8 @@
 </head>
 <body>
 <header>
-  <h1>Website Screenshot</h1>
-  <span>local, no timeouts</span>
+  <h1>Web Screenshot</h1>
+  <span>high resolution website captures</span>
 </header>
 <main>
   <form class="panel" id="form" autocomplete="off">
@@ -188,7 +194,8 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const STORE = "website-screenshot-settings";
+const IS_APP = !!(window.ipc && window.ipc.postMessage);
+if (IS_APP) document.documentElement.classList.add("app");
 let devices = [];
 let state = { device: "desktop", scale: 2, format: "png" };
 const history = [];
@@ -231,12 +238,17 @@ function refresh() {
   save();
 }
 
+let saveTimer = 0;
 function save() {
-  localStorage.setItem(STORE, JSON.stringify({
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(persist, 400);
+}
+function persist() {
+  fetch("/api/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
     url: $("url").value, device: $("device").value, width: $("width").value, height: $("height").value,
     scale: state.scale, format: state.format, quality: $("quality").value,
     fullPage: $("fullPage").checked, dark: $("dark").checked, delay: $("delay").value, timeout: $("timeout").value,
-  }));
+  }) }).catch(() => {});
 }
 
 async function init() {
@@ -245,9 +257,10 @@ async function init() {
   for (const d of devices) sel.add(new Option(`${d.label} (${d.width} x ${d.height})`, d.id));
   sel.add(new Option("Custom", "custom"));
 
-  const s = JSON.parse(localStorage.getItem(STORE) || "null");
-  if (s) {
+  const s = await fetch("/api/settings").then(r => r.json()).catch(() => null);
+  if (s && s.device) {
     $("url").value = s.url || ""; sel.value = s.device || "desktop";
+    state.base = sel.value !== "custom" ? sel.value : "desktop";
     $("width").value = s.width; $("height").value = s.height;
     state.scale = Number(s.scale) || 2; state.format = s.format || "png";
     $("quality").value = s.quality || 90; $("fullPage").checked = !!s.fullPage; $("dark").checked = !!s.dark;
@@ -285,11 +298,24 @@ function show(item) {
   pv.appendChild(img);
   $("meta").textContent = `${item.width.toLocaleString()} x ${item.height.toLocaleString()} px, ${fmtBytes(item.size)}, ${(item.ms / 1000).toFixed(1)} s`;
   const dl = $("download"); dl.href = item.src; dl.download = item.name; dl.hidden = false;
+  dl.textContent = IS_APP ? "Save" : "Download";
   $("zoom").hidden = false; $("zoom").textContent = "Actual size";
   $("copy").hidden = !(item.type === "image/png" && navigator.clipboard && window.ClipboardItem);
   if (item.warning) setStatus(item.warning, "warn"); else setStatus("");
   document.querySelectorAll("#history button").forEach(b => b.setAttribute("aria-current", String(b._item === item)));
 }
+
+// Called by the app window after a native save finished.
+window.__saved = (path, ok) => {
+  if (!ok) { if (path) setStatus("Saving failed.", "error"); return; }
+  const el = $("status");
+  el.className = "status";
+  el.textContent = "Saved to " + path + ".";
+  const b = document.createElement("button");
+  b.type = "button"; b.className = "link"; b.textContent = "Show in folder";
+  b.onclick = () => window.ipc.postMessage("reveal:" + path);
+  el.appendChild(b);
+};
 
 $("zoom").addEventListener("click", () => {
   const actual = $("preview").classList.toggle("actual");

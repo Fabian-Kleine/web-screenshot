@@ -61,6 +61,22 @@ impl BrowserPool {
         *guard = Some(running);
         Ok(browser)
     }
+
+    /// Closes the headless browser. Child processes are not cleaned up
+    /// automatically when the app exits, so this must run before exiting.
+    pub async fn shutdown(&self) {
+        let Some(running) = self.inner.lock().await.take() else { return };
+        match Arc::try_unwrap(running.browser) {
+            Ok(mut browser) => {
+                let _ = browser.close().await;
+                let _ = browser.wait().await;
+            }
+            // A capture still holds a reference; dropping the last one kills
+            // the process (kill_on_drop), and so does process exit below.
+            Err(browser) => drop(browser),
+        }
+        let _ = tokio::fs::remove_dir_all(browser_profile_dir()).await;
+    }
 }
 
 async fn launch() -> Result<Running> {
@@ -69,7 +85,11 @@ async fn launch() -> Result<Running> {
         .viewport(None)
         .request_timeout(Duration::from_secs(MAX_REQUEST_SECS))
         .launch_timeout(Duration::from_secs(30))
-        .args(["--hide-scrollbars", "--mute-audio", "--disable-dev-shm-usage"]);
+        .args(["--hide-scrollbars", "--mute-audio", "--disable-dev-shm-usage"])
+        // Own profile per app run: the library default is shared by every
+        // chromiumoxide program on the machine, and Chromium refuses to start
+        // on a profile that another instance holds.
+        .user_data_dir(browser_profile_dir());
     if let Ok(path) = std::env::var("CHROME_PATH") {
         builder = builder.chrome_executable(path);
     }
@@ -90,6 +110,10 @@ async fn launch() -> Result<Running> {
 }
 
 const MAX_REQUEST_SECS: u64 = 600;
+
+pub fn browser_profile_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("web-screenshot-{}", std::process::id()))
+}
 
 async fn eval<T: DeserializeOwned>(page: &Page, expression: &str) -> Result<T> {
     let params = EvaluateParams::builder()

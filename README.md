@@ -1,8 +1,8 @@
-# website-screenshot
+# Web Screenshot
 
-A small standalone tool for high resolution website screenshots. It drives a headless
-Chrome or Edge that is already installed on your machine and serves a simple UI in your
-browser. Everything runs locally, so there are no request timeouts.
+A small desktop app for high resolution website screenshots. It drives a headless Chrome
+or Edge that is already installed on your machine, and everything runs locally, so there
+are no request timeouts.
 
 ## Run
 
@@ -10,20 +10,30 @@ browser. Everything runs locally, so there are no request timeouts.
 cargo run --release
 ```
 
-Or build once and run the single executable (the UI is embedded):
+Or build once and use the single executable (the UI is embedded):
 
 ```powershell
 cargo build --release
-.\target\release\website-screenshot.exe
+.\target\release\web-screenshot.exe
 ```
 
-It starts a server on http://127.0.0.1:4417 and opens the UI in your browser.
+The app opens in its own window (WebView2 on Windows, which ships with Windows 10 and 11).
+Save asks where to put the file and offers to show it in Explorer afterwards. Settings are
+remembered in `%LOCALAPPDATA%\web-screenshot`.
+
+### API only
+
+```powershell
+.\target\release\web-screenshot.exe --serve
+```
+
+Runs just the HTTP server on http://127.0.0.1:4417 (change with the `PORT` env var) without
+a window. The UI is also available in a regular browser at that address.
 
 | Env var       | Default        | Purpose                                         |
 | ------------- | -------------- | ----------------------------------------------- |
-| `PORT`        | `4417`         | Port to listen on (always bound to 127.0.0.1)   |
 | `CHROME_PATH` | auto detected  | Chrome / Edge / Chromium executable to use      |
-| `NO_OPEN`     | unset          | Set to skip opening the browser on start        |
+| `PORT`        | `4417`         | Port for `--serve` (always bound to 127.0.0.1)  |
 
 ## Features
 
@@ -33,9 +43,9 @@ It starts a server on http://127.0.0.1:4417 and opens the UI in your browser.
   stitched from tiles, up to 65,535 px tall for PNG and JPEG (WebP is capped at
   16,383 px by the format itself).
 - Configurable load timeout (5 to 600 s). If a page never finishes loading, whatever has
-  rendered is captured and a warning is returned.
+  rendered is captured and a warning is shown.
 - Works with `localhost` and private network URLs, so you can capture your own dev
-  servers. The server itself only listens on 127.0.0.1.
+  servers. The internal server only listens on 127.0.0.1.
 - Every capture runs in a fresh browser context (no shared cookies or storage).
 
 ## API

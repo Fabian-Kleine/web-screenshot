@@ -1,11 +1,16 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
 mod capture;
 mod options;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
@@ -17,56 +22,111 @@ use tokio::sync::Semaphore;
 use capture::BrowserPool;
 
 const INDEX_HTML: &str = include_str!("../ui/index.html");
+const DEFAULT_SERVE_PORT: u16 = 4417;
 
-struct AppState {
-    pool: BrowserPool,
+pub struct AppState {
+    pub pool: BrowserPool,
     /// Big full page captures are memory hungry, so limit parallel work.
     slots: Semaphore,
 }
 
 type Shared = Arc<AppState>;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let port: u16 = std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(4417);
+/// Per user data folder: settings and the WebView profile.
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("web-screenshot")
+}
+
+fn settings_path() -> PathBuf {
+    data_dir().join("settings.json")
+}
+
+fn main() {
+    let serve = std::env::args().any(|a| a == "--serve");
+    if serve {
+        attach_console();
+    }
+
+    let rt = tokio::runtime::Runtime::new().expect("failed to start the async runtime");
     let state: Shared = Arc::new(AppState { pool: BrowserPool::default(), slots: Semaphore::new(3) });
 
     // Warm up the browser so the first capture is fast.
     {
         let state = state.clone();
-        tokio::spawn(async move {
+        rt.spawn(async move {
             if let Err(e) = state.pool.get().await {
                 eprintln!("[screenshot] browser launch failed: {e:#}");
             }
         });
     }
 
-    let app = Router::new()
-        .route("/", get(|| async { Html(INDEX_HTML) }))
-        .route("/api/devices", get(devices))
-        .route("/api/screenshot", get(screenshot_get).post(screenshot_post))
-        .with_state(state);
+    // Only reachable from this machine. The app window uses a random free port.
+    let port = if serve {
+        std::env::var("PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_SERVE_PORT)
+    } else {
+        0
+    };
+    let listener = match rt.block_on(tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))) {
+        Ok(l) => l,
+        Err(e) => return app::fatal(&format!("Could not start the local server on port {port}: {e}")),
+    };
+    let url = format!("http://{}", listener.local_addr().expect("listener has an address"));
+    rt.spawn(axum::serve(listener, router(state.clone())).into_future());
 
-    // Only reachable from this machine.
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    let url = format!("http://{addr}");
-    println!("website-screenshot running at {url}");
-    if std::env::var_os("NO_OPEN").is_none() {
-        open_in_browser(&url);
+    if serve {
+        println!("web-screenshot API running at {url} (Ctrl+C to stop)");
+        rt.block_on(async {
+            let _ = tokio::signal::ctrl_c().await;
+            state.pool.shutdown().await;
+        });
+        return;
     }
-    axum::serve(listener, app).await?;
-    Ok(())
+
+    app::run(rt, state, &url);
 }
 
-fn open_in_browser(url: &str) {
+/// In release builds the app has no console. With --serve from a terminal,
+/// attach to the parent console so log output is visible.
+fn attach_console() {
     #[cfg(windows)]
-    let cmd = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
-    #[cfg(target_os = "macos")]
-    let cmd = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let cmd = std::process::Command::new("xdg-open").arg(url).spawn();
-    let _ = cmd;
+    unsafe {
+        windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn router(state: Shared) -> Router {
+    Router::new()
+        .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route("/api/devices", get(devices))
+        .route("/api/settings", get(get_settings).put(put_settings))
+        .route("/api/screenshot", get(screenshot_get).post(screenshot_post))
+        .with_state(state)
+}
+
+async fn get_settings() -> Response {
+    match tokio::fs::read(settings_path()).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(_) => Json(json!({})).into_response(),
+    }
+}
+
+async fn put_settings(body: Bytes) -> Response {
+    if serde_json::from_slice::<Map<String, Value>>(&body).is_err() {
+        return error(StatusCode::BAD_REQUEST, "Settings must be a JSON object");
+    }
+    let path = settings_path();
+    if let Some(dir) = path.parent() {
+        let _ = tokio::fs::create_dir_all(dir).await;
+    }
+    match tokio::fs::write(&path, &body).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &format!("Could not save settings: {e}")),
+    }
 }
 
 async fn devices() -> Json<Value> {
