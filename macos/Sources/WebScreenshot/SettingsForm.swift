@@ -9,7 +9,7 @@ struct SettingsForm: View {
 
         Form {
             Section("Viewport") {
-                Picker("Device", selection: Binding(get: { model.settings.device }, set: model.chooseDevice)) {
+                Picker("Device", selection: Binding(get: { model.settings.device }, set: { model.chooseDevice($0) })) {
                     ForEach(model.devices) { device in
                         Text(device.label).tag(device.id)
                     }
