@@ -21,7 +21,8 @@ use tokio::sync::Semaphore;
 
 use capture::BrowserPool;
 
-const INDEX_HTML: &str = include_str!("../ui/index.html");
+/// The React UI (web/), built into one self-contained file. build.rs checks that it exists.
+const INDEX_HTML: &str = include_str!("../web/dist/index.html");
 const DEFAULT_SERVE_PORT: u16 = 4417;
 
 pub struct AppState {
@@ -34,6 +35,10 @@ type Shared = Arc<AppState>;
 
 /// Per user data folder: settings and the WebView profile.
 pub fn data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join("Library/Application Support/web-screenshot");
+    }
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
         .map(PathBuf::from)
@@ -48,6 +53,9 @@ fn settings_path() -> PathBuf {
 
 fn main() {
     let serve = std::env::args().any(|a| a == "--serve");
+    // Set by the macOS app, which runs this binary as its capture backend: exit
+    // when the parent closes our stdin (or dies), so no server is left behind.
+    let stdin_lifeline = std::env::args().any(|a| a == "--stdin-lifeline");
     if serve {
         attach_console();
     }
@@ -80,9 +88,22 @@ fn main() {
 
     if serve {
         println!("web-screenshot API running at {url} (Ctrl+C to stop)");
+        let (tx, parent_gone) = tokio::sync::oneshot::channel::<()>();
+        if stdin_lifeline {
+            // A plain thread: a blocked stdin read must not hold up runtime shutdown.
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+                let _ = tx.send(());
+            });
+        } else {
+            std::mem::forget(tx);
+        }
         rt.block_on(async {
-            let _ = tokio::signal::ctrl_c().await;
-            state.pool.shutdown().await;
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = parent_gone => {}
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), state.pool.shutdown()).await;
         });
         return;
     }

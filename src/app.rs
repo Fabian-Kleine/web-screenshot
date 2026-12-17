@@ -162,31 +162,9 @@ fn reveal(path: &str) {
     }
 }
 
-/// A simple generated icon: a dark rounded square with a camera lens.
+/// The window and taskbar icon (the .exe icon itself comes from build.rs).
 fn app_icon() -> Icon {
-    const S: u32 = 64;
-    let mut rgba = vec![0u8; (S * S * 4) as usize];
-    let c = (S as f32 - 1.0) / 2.0;
-    for y in 0..S {
-        for x in 0..S {
-            let (fx, fy) = (x as f32, y as f32);
-            // Rounded square mask
-            let r = 14.0;
-            let dx = (fx - c).abs() - (c - r);
-            let dy = (fy - c).abs() - (c - r);
-            let outside = dx.max(0.0).hypot(dy.max(0.0)) - r;
-            let square_alpha = (0.5 - outside).clamp(0.0, 1.0);
-            // Lens rings
-            let d = (fx - c).hypot(fy - c);
-            let ring = ((4.0 - (d - 17.0).abs()).clamp(0.0, 1.0)).max((9.0 - d).clamp(0.0, 1.0));
-            let (bg, fg) = (24.0, 250.0);
-            let v = bg + (fg - bg) * ring;
-            let i = ((y * S + x) * 4) as usize;
-            rgba[i] = v as u8;
-            rgba[i + 1] = v as u8;
-            rgba[i + 2] = (v + 2.0).min(255.0) as u8;
-            rgba[i + 3] = (square_alpha * 255.0) as u8;
-        }
-    }
-    Icon::from_rgba(rgba, S, S).expect("valid icon")
+    let img = image::load_from_memory(include_bytes!("../assets/icon-256.png")).expect("valid icon").into_rgba8();
+    let (w, h) = img.dimensions();
+    Icon::from_rgba(img.into_raw(), w, h).expect("valid icon")
 }

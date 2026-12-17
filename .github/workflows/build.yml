@@ -1,0 +1,101 @@
+name: Build
+
+# Builds the Windows executable and the macOS app on every push and pull request.
+# Pushing a tag like v0.2.0 also publishes both as a GitHub release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build the web UI
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the app
+        run: cargo build --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-screenshot-windows
+          path: target/release/web-screenshot.exe
+          if-no-files-found: error
+
+  macos:
+    name: macOS
+    # macOS 26 SDK: Liquid Glass APIs and Icon Composer icons.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the app
+        run: macos/build-app.sh
+
+      - name: Zip the app
+        working-directory: macos/build
+        run: ditto -c -k --sequesterRsrc --keepParent "Web Screenshot.app" web-screenshot-macos.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-screenshot-macos
+          path: macos/build/web-screenshot-macos.zip
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            web-screenshot.exe
+            web-screenshot-macos.zip

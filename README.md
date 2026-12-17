@@ -4,20 +4,52 @@ A small desktop app for high resolution website screenshots. It drives a headles
 or Edge that is already installed on your machine, and everything runs locally, so there
 are no request timeouts.
 
-## Run
+## Layout
+
+| Folder    | What it is                                                                          |
+| --------- | ----------------------------------------------------------------------------------- |
+| `src/`    | The Rust app: capture engine, local HTTP API and (on Windows) the WebView window     |
+| `web/`    | The Windows UI: React + [swiftcn](https://github.com/Fabian-Kleine/swiftcn) components, built into one HTML file that the binary embeds |
+| `macos/`  | The native macOS app in SwiftUI. It runs the Rust binary as a hidden capture backend |
+
+## Windows
+
+Build the UI first (it is embedded into the executable), then the app:
 
 ```powershell
-cargo run --release
-```
-
-Or build once and use the single executable (the UI is embedded):
-
-```powershell
+cd web; pnpm install; pnpm build; cd ..
 cargo build --release
 .\target\release\web-screenshot.exe
 ```
 
-The app opens in its own window (WebView2 on Windows, which ships with Windows 10 and 11).
+While working on the UI, run `web-screenshot --serve` and `pnpm dev` in `web/`: Vite proxies
+`/api` to the server on port 4417.
+
+## macOS
+
+```sh
+macos/build-app.sh          # builds web/, the Rust backend and the SwiftUI app
+open "macos/build/Web Screenshot.app"
+```
+
+The app needs macOS 26 or later. It starts `web-screenshot --serve --stdin-lifeline` from inside
+its bundle on a free port; the backend exits when the app quits (or crashes). For development,
+`cargo build --release` once and then `cd macos && swift run`: the app finds the backend in
+`target/`, or wherever `WEB_SCREENSHOT_BACKEND` points. Settings are kept in the app's
+preferences; save, copy, share and drag out work like in any Mac app.
+
+## Icons and builds
+
+The macOS icon is the Icon Composer file `macos/Support/AppIcon.icon`, compiled by `actool`
+into the bundle. Windows uses `assets/icon.ico` for the executable and `assets/icon-256.png` for
+the window; `assets/icon.png` is the 1024 px source.
+
+GitHub Actions (`.github/workflows/build.yml`) builds `web-screenshot.exe` and the zipped macOS
+app on every push and pull request, as workflow artifacts. Pushing a `v*` tag also publishes
+both on a GitHub release. The macOS app is only ad-hoc signed, so after downloading it run
+`xattr -dr com.apple.quarantine "Web Screenshot.app"` (or right-click it and choose Open).
+
+On Windows the app opens in its own window (WebView2, which ships with Windows 10 and 11).
 Save asks where to put the file and offers to show it in Explorer afterwards. Settings are
 remembered in `%LOCALAPPDATA%\web-screenshot`.
 

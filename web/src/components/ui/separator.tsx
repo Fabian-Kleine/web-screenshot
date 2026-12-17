@@ -1,0 +1,24 @@
+import { Separator as SeparatorPrimitive } from "@base-ui/react/separator"
+
+import { cn } from "@/lib/cn"
+
+/** A hairline in the separator colour, like `Divider()`. */
+function Separator({
+  className,
+  orientation = "horizontal",
+  ...props
+}: Omit<SeparatorPrimitive.Props, "className"> & { className?: string }) {
+  return (
+    <SeparatorPrimitive
+      data-slot="separator"
+      orientation={orientation}
+      className={cn(
+        "shrink-0 bg-separator data-[orientation=horizontal]:h-px data-[orientation=horizontal]:w-full data-[orientation=vertical]:w-px data-[orientation=vertical]:self-stretch",
+        className,
+      )}
+      {...props}
+    />
+  )
+}
+
+export { Separator }
